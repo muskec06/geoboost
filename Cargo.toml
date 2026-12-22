@@ -1,6 +1,6 @@
 [package]
 name = "geoboost"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "GeoBoost: speed up high-latency GEO satellite links on Windows (satmux-protocol client)"
 license = "MIT"

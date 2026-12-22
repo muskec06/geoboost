@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-22
 
 ### Security
 - The 1-RTT gate now refuses requests from web pages. It only accepts a `Host` of `127.0.0.1`, `localhost` or `[::1]` on the gate port, and rejects requests that carry `Origin` or `Sec-Fetch-*` headers. Before, a malicious page could use DNS rebinding to make your ground server fetch addresses on its own network and read the response.
