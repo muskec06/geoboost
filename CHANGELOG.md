@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Security
 - The 1-RTT gate now refuses requests from web pages. It only accepts a `Host` of `127.0.0.1`, `localhost` or `[::1]` on the gate port, and rejects requests that carry `Origin` or `Sec-Fetch-*` headers. Before, a malicious page could use DNS rebinding to make your ground server fetch addresses on its own network and read the response.
+- Ground server (`server/satmux.py`): connects only to public addresses by default, also after redirects, so a client cannot reach the server's localhost, private network or cloud metadata service. Use `--allow-private` or `SATMUX_ALLOW_PRIVATE=1` to allow them. Decompressed frames are capped at 4 MB.
 - The control panel and the local HTTP proxy cap the size of a request head (16 KB and 64 KB) and refuse a head that is cut off.
 
 ### Fixed

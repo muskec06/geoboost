@@ -6,8 +6,11 @@
 #
 # Custom port:  PORT=8444 bash install-server.sh
 #
-# The ground server is the unmodified satmux.py (https://github.com/Th0rgal/satmux),
-# installed as a hardened systemd service with BBR and satellite-friendly TCP settings.
+# The ground server is satmux.py (https://github.com/Th0rgal/satmux) with two small
+# GeoBoost safety changes (public destinations only, capped decompression), installed
+# as a hardened systemd service with BBR and satellite-friendly TCP settings.
+# To let clients reach the server's private network too, add SATMUX_ALLOW_PRIVATE=1
+# to /etc/geoboost.env and restart the service.
 set -euo pipefail
 
 PORT="${PORT:-8444}"

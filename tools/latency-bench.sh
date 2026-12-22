@@ -25,7 +25,7 @@ PSK="$(openssl rand -hex 32)"
 (cd "$ROOT" && cargo build --release -q)
 
 python3 -I "$ROOT/tools/origins.py" "$W/www" "$W/cert.pem" "$W/key.pem" &
-SATMUX_PSK="$PSK" python3 -I "$ROOT/server/satmux.py" server --host 127.0.0.1 --port 8444 >/dev/null 2>&1 &
+SATMUX_PSK="$PSK" python3 -I "$ROOT/server/satmux.py" server --host 127.0.0.1 --port 8444 --allow-private >/dev/null 2>&1 &
 python3 -I "$ROOT/tools/satrelay.py" 19444 127.0.0.1 8444 "$OW" "$RATE" &
 python3 -I "$ROOT/tools/satrelay.py" 19000 127.0.0.1 9000 "$OW" "$RATE" &
 python3 -I "$ROOT/tools/satrelay.py" 19443 127.0.0.1 443  "$OW" "$RATE" &

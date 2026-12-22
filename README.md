@@ -75,7 +75,7 @@ GeoBoost avoids all three. Your traffic rides **pre-warmed connections** to a sm
 - **Live control panel** showing per-carrier latency, throughput, bytes saved, a built-in speed test and the log.
 - **Tray app.** The tray icon's color shows the connection state at a glance.
 - **Small and self-contained.** ~3 MB `.exe` written in Rust with tokio. The PSK is encrypted with Windows DPAPI.
-- **Works with the existing server.** GeoBoost speaks the [satmux](https://github.com/Th0rgal/satmux) v3 wire protocol byte for byte, and the ground server is the unmodified `satmux.py`.
+- **Works with the existing server.** GeoBoost speaks the [satmux](https://github.com/Th0rgal/satmux) v3 wire protocol byte for byte, and the ground server is `satmux.py` with two small safety changes (see [Security model](#security-model)).
 
 ## How it works
 
@@ -294,6 +294,7 @@ GeoBoost is a performance tool, **not a VPN**. Please read this before using it 
 
 - **Tunnel mode:** HTTPS stays encrypted end-to-end between your browser and the website, so your ground server cannot read it. GeoBoost itself adds no encryption in this mode, which means destination hostnames and any plain-HTTP traffic are visible on the satellite hop.
 - **1-RTT gate:** TLS terminates on **your** ground server, which sees the full request and response, including cookies and tokens. Only use it with a server you control. Gate requests are encrypted on the satellite hop with a BLAKE2b keystream but have **no integrity tag (MAC)**, a limitation of the satmux v3 protocol. The gate only accepts requests from local tools: requests from web pages (with an `Origin` or `Sec-Fetch-*` header, or a `Host` other than `127.0.0.1`, `localhost` or `[::1]` on the gate port) get `403`.
+- **Ground server destinations:** the server only connects to public addresses. Loopback, private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), CGNAT, link-local and cloud metadata (`169.254.169.254`) addresses are refused, including after redirects. The name is resolved once and the checked address is the one used. To allow them, start the server with `--allow-private` or put `SATMUX_ALLOW_PRIVATE=1` in `/etc/geoboost.env`. Decompressed frames are capped at 4 MB.
 - **Authentication:** carriers authenticate with HMAC-SHA256 over a 256-bit pre-shared key. The PSK is stored encrypted with **Windows DPAPI** and can only be decrypted by your Windows account.
 - **Local panel:** it listens on `127.0.0.1` only, requires a random per-run token, and validates the `Host` header to block DNS-rebinding attacks from web pages.
 
@@ -402,7 +403,7 @@ src/
   win.rs        Windows: tray, WinINet proxy, git, env vars, DPAPI, autostart, session-end handling
   nowin.rs      non-Windows stubs for headless testing
 server/
-  satmux.py           upstream ground server (unmodified)
+  satmux.py           upstream ground server + 2 GeoBoost safety changes
   install-server.sh   one-command, hardened server setup
 tools/
   satrelay.py         GEO satellite link emulator (delay, handshake cost, bandwidth cap)
@@ -436,4 +437,4 @@ The Windows build is exercised under Wine: DPAPI, proxy registry changes, fallba
 
 GeoBoost is released under the [MIT License](LICENSE).
 
-The wire protocol and the ground server (`server/satmux.py`) come from **[satmux](https://github.com/Th0rgal/satmux)** by Thomas Marchand (MIT). GeoBoost is an independent Windows client that is protocol-compatible with it. The upstream license is included at [`server/LICENSE-satmux-upstream`](server/LICENSE-satmux-upstream).
+The wire protocol and the ground server (`server/satmux.py`) come from **[satmux](https://github.com/Th0rgal/satmux)** by Thomas Marchand (MIT). GeoBoost is an independent Windows client that is protocol-compatible with it. `server/satmux.py` carries two GeoBoost changes, marked `GeoBoost change` in the source: it only connects to public addresses unless started with `--allow-private`, and it caps decompressed frames at 4 MB. The upstream license is included at [`server/LICENSE-satmux-upstream`](server/LICENSE-satmux-upstream).

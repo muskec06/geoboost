@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import os
 import socket
 import ssl
@@ -42,6 +43,43 @@ FT_RST = 7         # abort / connect error
 FT_PING = 8        # 8B float64 timestamp
 FT_PONG = 9        # 8B float64 timestamp
 FT_FETCH = 10      # encrypted 1-RTT Ground-TLS HTTP/HTTPS request
+
+
+# GeoBoost change: by default the server only connects to public addresses, so a
+# client cannot reach the server's own localhost, private network or cloud
+# metadata service. `--allow-private` (or SATMUX_ALLOW_PRIVATE=1) turns this off.
+ALLOW_PRIVATE = False
+# GeoBoost change: cap decompressed frames (zip-bomb guard).
+MAX_DECOMPRESSED = 4 * 1024 * 1024
+
+
+def safe_decompress(data: bytes) -> bytes:
+    d = zlib.decompressobj()
+    out = d.decompress(data, MAX_DECOMPRESSED)
+    if d.unconsumed_tail or not d.eof:
+        raise ValueError("compressed frame too large or truncated")
+    return out
+
+
+def is_public_address(ip: str) -> bool:
+    a = ipaddress.ip_address(ip.split("%", 1)[0])
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_global and not a.is_multicast
+
+
+async def open_target(host: str, port: int, **kw):
+    """open_connection() that refuses non-public destinations unless ALLOW_PRIVATE.
+
+    The name is resolved once and the checked address is the one connected to,
+    so DNS cannot switch it to an internal address in between."""
+    if ALLOW_PRIVATE:
+        return await asyncio.open_connection(host, port, **kw)
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for *_, sa in infos:
+        if is_public_address(sa[0]):
+            return await asyncio.open_connection(sa[0], port, **kw)
+    raise PermissionError(f"{host} is not a public address (server started without --allow-private)")
 
 
 def tune_socket(sock: socket.socket, mss: int = 1280):
@@ -137,7 +175,7 @@ class CarrierConn:
     def unpack_enc(self, payload: bytes) -> bytes:
         seq = struct.unpack("!Q", payload[:8])[0]
         comp = xor_keystream(self.rx_key, seq, payload[8:])
-        return zlib.decompress(comp)
+        return safe_decompress(comp)
 
     async def send_raw(self, buf: bytes) -> bool:
         if not self.alive or self.writer.is_closing():
@@ -214,7 +252,7 @@ async def run_server(listen_host: str, listen_port: int, psk: bytes):
             host = payload[:nul].decode("utf-8")
             port = struct.unpack("!H", payload[nul + 1 : nul + 3])[0]
             st["port"] = port
-            t_reader, t_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=8.0)
+            t_reader, t_writer = await asyncio.wait_for(open_target(host, port), timeout=8.0)
             sock = t_writer.get_extra_info("socket")
             if sock:
                 tune_socket(sock, mss=1400)
@@ -259,7 +297,7 @@ async def run_server(listen_host: str, listen_port: int, psk: bytes):
                 path = (p.path or "/") + (f"?{p.query}" if p.query else "")
 
                 t_reader, t_writer = await asyncio.wait_for(
-                    asyncio.open_connection(
+                    open_target(
                         host,
                         port,
                         ssl=upstream_ssl if scheme == "https" else None,
@@ -443,7 +481,7 @@ async def run_server(listen_host: str, listen_port: int, psk: bytes):
                         if ftype == FT_DATA_RAW:
                             raw = payload
                         elif ftype == FT_DATA_ZLIB:
-                            raw = zlib.decompress(payload)
+                            raw = safe_decompress(payload)
                         else:
                             raw = cc.unpack_enc(payload)
                         if st["pending"] is not None:
@@ -562,7 +600,7 @@ async def run_client(
                         if ftype == FT_DATA_RAW:
                             raw = payload
                         elif ftype == FT_DATA_ZLIB:
-                            raw = zlib.decompress(payload)
+                            raw = safe_decompress(payload)
                         else:
                             raw = cc.unpack_enc(payload)
                         st["writer"].write(raw)
@@ -974,7 +1012,15 @@ def main():
     ap.add_argument("--http-port", type=int, default=8080)
     ap.add_argument("--fast-port", type=int, default=8081)
     ap.add_argument("--gh-sock", default=os.environ.get("SATMUX_GH_SOCK", "/tmp/satmux-gh-tls.sock"))
+    ap.add_argument(
+        "--allow-private",
+        action="store_true",
+        default=os.environ.get("SATMUX_ALLOW_PRIVATE", "") == "1",
+        help="server: also connect to loopback, private and link-local addresses",
+    )
     args = ap.parse_args()
+    global ALLOW_PRIVATE
+    ALLOW_PRIVATE = args.allow_private
     if not args.psk_hex:
         sys.exit("Missing --psk-hex or ORB_MUX_PSK")
     psk = bytes.fromhex(args.psk_hex)
