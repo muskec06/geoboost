@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,9 @@ pub const HDR_LEN: usize = 7;
 pub const MAX_CHUNK: usize = 16384;
 const MAX_QUEUED: i64 = 512 * 1024;
 const MAX_DECOMPRESSED: u64 = 4 * 1024 * 1024;
+/// Data the server sent for one stream that the local app has not read yet.
+/// Past this the stream is reset, so one stalled app never blocks the whole carrier.
+pub const MAX_STREAM_BUFFER: usize = 8 * 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -105,8 +108,60 @@ pub enum ToLocal {
     Close,
 }
 
+/// Carrier → local socket queue. It never makes the carrier reader wait: the
+/// protocol has no per-stream flow control, so waiting on one slow app would
+/// stall every other stream on the same carrier. The amount of unread data is
+/// capped per stream instead (`MAX_STREAM_BUFFER`).
+#[derive(Clone)]
+pub struct LocalTx {
+    tx: mpsc::UnboundedSender<ToLocal>,
+    pending: Arc<AtomicUsize>,
+}
+
+pub struct LocalRx {
+    rx: mpsc::UnboundedReceiver<ToLocal>,
+    pending: Arc<AtomicUsize>,
+}
+
+pub fn local_channel() -> (LocalTx, LocalRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    (LocalTx { tx, pending: pending.clone() }, LocalRx { rx, pending })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushError {
+    /// The local socket is gone.
+    Closed,
+    /// The local app has not read `MAX_STREAM_BUFFER` bytes.
+    Overflow,
+}
+
+impl LocalTx {
+    pub fn push(&self, msg: ToLocal) -> Result<(), PushError> {
+        if let ToLocal::Data(d) = &msg {
+            let n = d.len();
+            if self.pending.fetch_add(n, Ordering::Relaxed) + n > MAX_STREAM_BUFFER {
+                self.pending.fetch_sub(n, Ordering::Relaxed);
+                return Err(PushError::Overflow);
+            }
+        }
+        self.tx.send(msg).map_err(|_| PushError::Closed)
+    }
+}
+
+impl LocalRx {
+    pub async fn recv(&mut self) -> Option<ToLocal> {
+        let m = self.rx.recv().await;
+        if let Some(ToLocal::Data(d)) = &m {
+            self.pending.fetch_sub(d.len(), Ordering::Relaxed);
+        }
+        m
+    }
+}
+
 struct StreamEntry {
-    tx: mpsc::Sender<ToLocal>,
+    tx: LocalTx,
     got_first: bool,
 }
 
@@ -199,7 +254,7 @@ impl Carrier {
     }
 
     /// Register a new local stream and return its id.
-    pub fn register_stream(&self, tx: mpsc::Sender<ToLocal>) -> u32 {
+    pub fn register_stream(&self, tx: LocalTx) -> u32 {
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         self.streams.lock().unwrap().insert(sid, StreamEntry { tx, got_first: false });
         self.inflight_opens.fetch_add(1, Ordering::Relaxed);
@@ -320,7 +375,7 @@ async fn reader_loop(c: Arc<Carrier>, mut r: OwnedReadHalf) {
         let Some(tx) = tx else { continue };
 
         if is_end {
-            let _ = tx.send(ToLocal::Close).await;
+            let _ = tx.push(ToLocal::Close);
             continue;
         }
 
@@ -333,9 +388,18 @@ async fn reader_loop(c: Arc<Carrier>, mut r: OwnedReadHalf) {
         match raw {
             Some(raw) => {
                 c.stats.app_down.fetch_add(raw.len() as u64, Ordering::Relaxed);
-                if tx.send(ToLocal::Data(raw)).await.is_err() {
+                match tx.push(ToLocal::Data(raw)) {
+                    Ok(()) => {}
                     // Local side is gone: stop the remote end too.
-                    c.abort_stream(sid);
+                    Err(PushError::Closed) => c.abort_stream(sid),
+                    Err(PushError::Overflow) => {
+                        crate::logx::log(&format!(
+                            "Carrier #{}: an app stopped reading a connection ({} MB unread), connection reset",
+                            c.idx,
+                            MAX_STREAM_BUFFER / (1024 * 1024)
+                        ));
+                        c.abort_stream(sid);
+                    }
                 }
             }
             None => c.abort_stream(sid),
@@ -453,7 +517,7 @@ impl Mux {
     }
 
     /// 0-RTT open: send FT_OPEN immediately; caller replies "connected" locally.
-    pub async fn open_optimistic(&self, host: &str, port: u16, tx: mpsc::Sender<ToLocal>) -> Option<(Arc<Carrier>, u32)> {
+    pub async fn open_optimistic(&self, host: &str, port: u16, tx: LocalTx) -> Option<(Arc<Carrier>, u32)> {
         let c = self.pick_wait().await?;
         let sid = c.register_stream(tx);
         let mut payload = Vec::with_capacity(host.len() + 3);
@@ -594,10 +658,25 @@ mod tests {
     fn keystream_matches_python() {
         // python3 -c "import satmux; print(satmux.xor_keystream(bytes(range(32)), 7, bytes(100)).hex())"
         let ks = xor_keystream(&(0u8..32).collect::<Vec<_>>(), 7, &[0u8; 100]);
-        let expected = std::env::var("GEOBOOST_KS_VECTOR").unwrap_or_default();
-        if !expected.is_empty() {
-            assert_eq!(hex::encode(ks), expected);
-        }
+        assert_eq!(
+            hex::encode(ks),
+            "3a9aafe26fee03d7df46200cbcf91386022e3914a644f3d2cd0fceb6590b7a40156a753cbe9d96a405c0e5d71d1276c1\
+             9628a49b56b6566294ea6ce31ca23d9b642292077c6e12604a412fd1645216432c793448152b2917e5b8a40f049b51be7485824f"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_queue_caps_unread_data() {
+        let (tx, mut rx) = local_channel();
+        let half = vec![0u8; MAX_STREAM_BUFFER / 2];
+        assert_eq!(tx.push(ToLocal::Data(half.clone())), Ok(()));
+        assert_eq!(tx.push(ToLocal::Data(half.clone())), Ok(()));
+        assert_eq!(tx.push(ToLocal::Data(vec![0u8; 1])), Err(PushError::Overflow));
+        // Reading frees room again.
+        assert!(matches!(rx.recv().await, Some(ToLocal::Data(_))));
+        assert_eq!(tx.push(ToLocal::Data(vec![0u8; 1])), Ok(()));
+        drop(rx);
+        assert_eq!(tx.push(ToLocal::Close), Err(PushError::Closed));
     }
 
     #[test]

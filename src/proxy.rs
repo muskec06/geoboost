@@ -8,10 +8,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::mux::{frame, Carrier, Mux, ToLocal, FT_FETCH, FT_FIN, MAX_CHUNK};
+use crate::mux::{frame, local_channel, Carrier, LocalRx, Mux, ToLocal, FT_FETCH, FT_FIN, MAX_CHUNK};
 
 const SOCKS_OK: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 const SOCKS_FAIL: &[u8] = &[5, 4, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -19,6 +19,7 @@ const HTTP_OK: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const HTTP_BAD_GW: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 pub async fn serve(listener: TcpListener, mux: Arc<Mux>, kind: Kind) {
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     loop {
         let Ok((s, _)) = listener.accept().await else { continue };
         let _ = s.set_nodelay(true);
@@ -27,7 +28,7 @@ pub async fn serve(listener: TcpListener, mux: Arc<Mux>, kind: Kind) {
             match kind {
                 Kind::Socks => handle_socks(mux, s).await,
                 Kind::Http => handle_http(mux, s).await,
-                Kind::Gate => handle_gate(mux, s).await,
+                Kind::Gate => handle_gate(mux, s, port).await,
             }
         });
     }
@@ -42,7 +43,7 @@ pub enum Kind {
 
 // ---------------------------------------------------------------- common tunnel
 
-async fn local_writer(mut rx: mpsc::Receiver<ToLocal>, mut w: OwnedWriteHalf, idle: Option<Duration>) {
+async fn local_writer(mut rx: LocalRx, mut w: OwnedWriteHalf, idle: Option<Duration>) {
     loop {
         let msg = match idle {
             Some(d) => match timeout(d, rx.recv()).await {
@@ -108,7 +109,7 @@ async fn tunnel<R: AsyncRead + Unpin>(
     fail_reply: &[u8],
     first: Option<Vec<u8>>,
 ) {
-    let (tx, rx) = mpsc::channel::<ToLocal>(64);
+    let (tx, rx) = local_channel();
     let Some((c, sid)) = mux.open_optimistic(&host, port, tx).await else {
         let _ = w.write_all(fail_reply).await;
         let _ = w.shutdown().await;
@@ -190,7 +191,11 @@ struct Head {
     headers: Vec<String>, // without CRLF
 }
 
+const MAX_HEAD: u64 = 64 * 1024;
+
 async fn read_head<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Option<Head> {
+    // `take` bounds every single line too, not just the sum of lines.
+    let mut r = r.take(MAX_HEAD);
     let mut line = String::new();
     timeout(Duration::from_secs(10), r.read_line(&mut line)).await.ok()?.ok()?;
     let mut parts = line.trim_end().splitn(3, ' ');
@@ -198,13 +203,16 @@ async fn read_head<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Option<Head> {
     let target = parts.next()?.to_string();
     let proto = parts.next().unwrap_or("HTTP/1.1").to_string();
     let mut headers = Vec::new();
-    let mut total = 0usize;
     loop {
         let mut h = String::new();
         let n = timeout(Duration::from_secs(10), r.read_line(&mut h)).await.ok()?.ok()?;
-        total += n;
-        if n == 0 || h == "\r\n" || h == "\n" || total > 64 * 1024 || headers.len() > 200 {
+        if h == "\r\n" || h == "\n" {
             break;
+        }
+        // Cut off mid-head (size limit or EOF) or too many headers: refuse the request
+        // instead of passing the rest of the head on as if it were the body.
+        if n == 0 || !h.ends_with('\n') || headers.len() >= 200 {
+            return None;
         }
         headers.push(h.trim_end_matches(['\r', '\n']).to_string());
     }
@@ -283,10 +291,39 @@ async fn handle_http(mux: Arc<Mux>, s: TcpStream) {
 
 // ---------------------------------------------------------------- 1-RTT ground fetch gate
 
-async fn handle_gate(mux: Arc<Mux>, s: TcpStream) {
+/// The gate makes the ground server fetch any URL, so only local tools may use it,
+/// never a web page in the browser:
+/// - `Host` must name this port on loopback. A DNS-rebinding page sends its own
+///   domain here, so this check stops it from reading responses.
+/// - Browsers add `Origin` or `Sec-Fetch-*` to requests a page makes; curl,
+///   git and other tools do not.
+fn gate_request_allowed(head: &Head, port: u16) -> bool {
+    let mut host_ok = false;
+    for h in &head.headers {
+        let n = header_name(h);
+        if n == "origin" || n.starts_with("sec-fetch-") {
+            return false;
+        }
+        if n == "host" {
+            let v = h.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+            host_ok = [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")]
+                .iter()
+                .any(|ok| v.eq_ignore_ascii_case(ok));
+        }
+    }
+    host_ok
+}
+
+async fn handle_gate(mux: Arc<Mux>, s: TcpStream, port: u16) {
     let (r, mut w) = s.into_split();
     let mut r = BufReader::new(r);
     let Some(head) = read_head(&mut r).await else { return };
+    if !gate_request_allowed(&head, port) {
+        let _ = w
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nThe 1-RTT gate only accepts requests from local tools, not from web pages\n")
+            .await;
+        return;
+    }
     let url = head.target.trim_start_matches('/').to_string();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         let _ = w
@@ -298,7 +335,7 @@ async fn handle_gate(mux: Arc<Mux>, s: TcpStream) {
         let _ = w.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nNo warm carrier\n").await;
         return;
     };
-    let (tx, rx) = mpsc::channel::<ToLocal>(64);
+    let (tx, rx) = local_channel();
     let sid = c.register_stream(tx);
     let mut lines = vec![head.method.to_ascii_uppercase(), url];
     lines.extend(head.headers.iter().map(|h| h.trim().to_string()));
@@ -311,6 +348,7 @@ async fn handle_gate(mux: Arc<Mux>, s: TcpStream) {
     }
     c.stats_add_up(raw.len());
     if !c.send_raw(frame(FT_FETCH, sid, &payload)) {
+        c.abort_stream(sid);
         let _ = w.write_all(HTTP_BAD_GW).await;
         return;
     }
@@ -328,7 +366,37 @@ impl Carrier {
 
 #[cfg(test)]
 mod tests {
-    use super::split_host_port;
+    use super::{gate_request_allowed, read_head, split_host_port, Head};
+
+    fn head(headers: &[&str]) -> Head {
+        Head { method: "GET".into(), target: "/https://example.com/".into(), proto: "HTTP/1.1".into(), headers: headers.iter().map(|h| h.to_string()).collect() }
+    }
+
+    #[test]
+    fn gate_accepts_local_tools_only() {
+        assert!(gate_request_allowed(&head(&["Host: 127.0.0.1:18081", "User-Agent: curl/8.7.1"]), 18081));
+        assert!(gate_request_allowed(&head(&["host: LOCALHOST:18081"]), 18081));
+        // DNS rebinding: the browser sends the attacker's domain.
+        assert!(!gate_request_allowed(&head(&["Host: rebind.example:18081"]), 18081));
+        assert!(!gate_request_allowed(&head(&["Host: 127.0.0.1:9999"]), 18081));
+        assert!(!gate_request_allowed(&head(&[]), 18081));
+        // A page talking to 127.0.0.1 directly.
+        assert!(!gate_request_allowed(&head(&["Host: 127.0.0.1:18081", "Origin: https://evil.example"]), 18081));
+        assert!(!gate_request_allowed(&head(&["Host: 127.0.0.1:18081", "Sec-Fetch-Mode: no-cors"]), 18081));
+    }
+
+    #[tokio::test]
+    async fn head_size_is_limited() {
+        let ok = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nbody".to_vec();
+        let h = read_head(&mut &ok[..]).await.expect("valid head");
+        assert_eq!(h.headers, vec!["Host: a".to_string()]);
+        let mut huge = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        huge.extend(std::iter::repeat(b'a').take(100 * 1024));
+        huge.extend_from_slice(b"\r\n\r\n");
+        assert!(read_head(&mut &huge[..]).await.is_none());
+        assert!(read_head(&mut &b"GET / HTTP/1.1\r\nHost: a\r\n"[..]).await.is_none());
+    }
+
     #[test]
     fn host_port() {
         assert_eq!(split_host_port("example.com:443", 80), Some(("example.com".into(), 443)));

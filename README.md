@@ -293,7 +293,7 @@ Each change can be switched on or off in the panel:
 GeoBoost is a performance tool, **not a VPN**. Please read this before using it with sensitive accounts.
 
 - **Tunnel mode:** HTTPS stays encrypted end-to-end between your browser and the website, so your ground server cannot read it. GeoBoost itself adds no encryption in this mode, which means destination hostnames and any plain-HTTP traffic are visible on the satellite hop.
-- **1-RTT gate:** TLS terminates on **your** ground server, which sees the full request and response, including cookies and tokens. Only use it with a server you control. Gate requests are encrypted on the satellite hop with a BLAKE2b keystream but have **no integrity tag (MAC)**, a limitation of the satmux v3 protocol.
+- **1-RTT gate:** TLS terminates on **your** ground server, which sees the full request and response, including cookies and tokens. Only use it with a server you control. Gate requests are encrypted on the satellite hop with a BLAKE2b keystream but have **no integrity tag (MAC)**, a limitation of the satmux v3 protocol. The gate only accepts requests from local tools: requests from web pages (with an `Origin` or `Sec-Fetch-*` header, or a `Host` other than `127.0.0.1`, `localhost` or `[::1]` on the gate port) get `403`.
 - **Authentication:** carriers authenticate with HMAC-SHA256 over a 256-bit pre-shared key. The PSK is stored encrypted with **Windows DPAPI** and can only be decrypted by your Windows account.
 - **Local panel:** it listens on `127.0.0.1` only, requires a random per-run token, and validates the `Host` header to block DNS-rebinding attacks from web pages.
 

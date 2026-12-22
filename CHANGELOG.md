@@ -4,7 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+- The 1-RTT gate now refuses requests from web pages. It only accepts a `Host` of `127.0.0.1`, `localhost` or `[::1]` on the gate port, and rejects requests that carry `Origin` or `Sec-Fetch-*` headers. Before, a malicious page could use DNS rebinding to make your ground server fetch addresses on its own network and read the response.
+- The control panel and the local HTTP proxy cap the size of a request head (16 KB and 64 KB) and refuse a head that is cut off.
+
 ### Fixed
+- One app that stops reading a connection no longer freezes every other connection on the same carrier. Unread data is buffered per connection, up to 8 MB; past that, only that connection is reset.
+- A failed gate request no longer leaves its stream registered.
+- The keystream compatibility test now checks a fixed vector from `satmux.py` instead of passing when no vector was given.
 - README download links now point to `muskec06/geoboost` instead of the `OWNER` placeholder.
 
 ## [0.2.0] - 2026-11-12

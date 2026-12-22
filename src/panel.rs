@@ -45,8 +45,10 @@ async fn json_resp(s: &mut TcpStream, code: u16, v: Value) {
 
 pub async fn handle_conn(app: Arc<App>, mut s: TcpStream, port: u16) {
     let mut r = BufReader::new(&mut s);
+    // Bound the request head (every line included); the body has its own cap below.
+    let mut head = (&mut r).take(16 * 1024);
     let mut line = String::new();
-    if r.read_line(&mut line).await.is_err() {
+    if head.read_line(&mut line).await.is_err() {
         return;
     }
     let mut it = line.split_whitespace();
@@ -57,12 +59,15 @@ pub async fn handle_conn(app: Arc<App>, mut s: TcpStream, port: u16) {
     let mut clen = 0usize;
     loop {
         let mut h = String::new();
-        match r.read_line(&mut h).await {
-            Ok(0) | Err(_) => break,
+        match head.read_line(&mut h).await {
+            Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
         if h == "\r\n" || h == "\n" {
             break;
+        }
+        if !h.ends_with('\n') {
+            return; // head larger than the limit
         }
         if let Some((k, v)) = h.split_once(':') {
             let v = v.trim().to_string();

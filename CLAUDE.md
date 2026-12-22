@@ -26,6 +26,6 @@ GitHub Actions (`.github/workflows/build.yml`) her push ve PR'da Linux'ta testle
 
 ## Çalışma kuralı
 
-**Her zaman yeni bir dalda çalış, main'e doğrudan commit atma, işi pull request olarak sun.**
+**Değişiklikleri doğrudan `main` dalına commit'le ve push'la.** Pull request açma, kullanıcı ayrıca istemedikçe.
 
-`main` dalı GitHub'da bir ruleset ile korunuyor: doğrudan push, zorla push ve dal silme engelli; değişiklikler yalnızca pull request ile girebilir.
+`main` dalında artık koruma kuralı (ruleset) yok. Zorla push (force-push) ve geçmişi yeniden yazma yine yapılmaz. Push'tan önce `cargo test --release` çalıştırılır.
